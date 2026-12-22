@@ -28,7 +28,7 @@ os.makedirs(REPORTS_DIR, exist_ok=True)
 app = FastAPI(
     title="Agentic AI Academic Researcher API",
     description="Asynchronous REST API for autonomous academic literature discovery, hybrid RAG ingestion, and comparative review.",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 # Configure CORS Whitelist via ALLOWED_ORIGINS environment variable
@@ -109,13 +109,9 @@ def _execute_research_job(job_id: str, query: str, session_id: Optional[str], ap
     _save_persisted_job(job_id, JOBS[job_id])
     try:
         gc.collect()
-        if api_key and api_key.strip():
-            os.environ["GROQ_API_KEY"] = api_key.strip()
         from crew import run_research
-        result_text = run_research(query=query, save_report=True, session_id=session_id)
-        JOBS[job_id]["status"] = "completed"
-        JOBS[job_id]["result"] = result_text
-        JOBS[job_id]["completed_at"] = datetime.now().isoformat()
+        result_text = run_research(query=query, save_report=True, session_id=session_id, api_key=(api_key or "").strip())
+        JOBS[job_id].update(status="completed", result=result_text, completed_at=datetime.now().isoformat())
         _save_persisted_job(job_id, JOBS[job_id])
     except Exception as e:
         JOBS[job_id]["status"] = "failed"
@@ -135,7 +131,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Agentic AI Academic Researcher",
-        "version": "2.0.4",
+        "version": "2.1.0",
         "fast_model": os.getenv("GROQ_FAST_MODEL") or "groq/openai/gpt-oss-20b",
         "primary_model": os.getenv("GROQ_PRIMARY_MODEL") or os.getenv("GROQ_MODEL") or "groq/openai/gpt-oss-120b",
         "groq_configured": has_groq,
@@ -163,10 +159,7 @@ def create_research_job(request: ResearchRequest, background_tasks: BackgroundTa
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Research query cannot be empty.")
 
-    if request.api_key and request.api_key.strip():
-        os.environ["GROQ_API_KEY"] = request.api_key.strip()
-
-    if not os.getenv("GROQ_API_KEY") and not os.getenv("OPENAI_API_KEY"):
+    if not (request.api_key or "").strip() and not os.getenv("GROQ_API_KEY") and not os.getenv("OPENAI_API_KEY"):
         raise HTTPException(
             status_code=400,
             detail="GROQ_API_KEY is not set. Please provide it in the UI settings or configure it in your environment."
