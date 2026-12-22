@@ -77,13 +77,19 @@ flowchart TD
 
 ## 📊 Evaluation & Benchmark Suite
 
-An automated retrieval evaluation suite is provided in [`eval/evaluate_rag.py`](eval/evaluate_rag.py), measuring **Hit Rate @ 3**, **Mean Reciprocal Rank (MRR)**, and **Latency (ms)** on academic literature queries:
+[The evaluation script](eval/evaluate_rag.py) indexes the 1,400 titles and abstracts in the [Cranfield collection](https://ir.dcs.gla.ac.uk/resources/test_collections/cran/) using the application's in-memory retriever. It scores all 225 queries against the collection's document judgments. Grades 1 through 4 count as relevant, including items of minimal interest. The script excludes grade -1. The query positions in the archive correspond to the judgment IDs.
 
-| Retrieval Strategy | Hit Rate @ 3 | MRR | Avg Latency (ms) | Key Benefit |
-| :--- | :---: | :---: | :---: | :--- |
-| **Dense Only** | 1.000 | 1.000 | 22.80 ms | High conceptual similarity |
-| **Sparse (BM25)** | 1.000 | 1.000 | 13.00 ms | Exact acronym and keyword match |
-| **Hybrid (RRF Fusion)** | **1.000** | **1.000** | **13.00 ms** | **Optimal balance of recall + precision** |
+| Ranking method | Relevant first result | At least one relevant result in top 3 | MRR@3 | Mean recall@3 |
+| --- | ---: | ---: | ---: | ---: |
+| TF-IDF cosine | 66/225 (29.3%) | 139/225 (61.8%) | 0.442 | 18.1% |
+| BM25 | 70/225 (31.1%) | 146/225 (64.9%) | 0.467 | 17.7% |
+| Hybrid RRF | 76/225 (33.8%) | 145/225 (64.4%) | 0.480 | 18.7% |
+
+The hybrid method ranked a relevant document first on six more queries than BM25. BM25 returned at least one relevant document in the top three on one more query than hybrid. MRR@3 measures the reciprocal rank of the first relevant result, with zero for a miss. Mean recall@3 averages the fraction of each query's relevant documents retrieved in three results.
+
+[Recorded rankings and timings](eval/cranfield_results.json) come from a local Windows run with Python 3.11.0, NumPy 1.26.4 and rank-bm25 0.2.2. After ten warm-up searches, three shuffled passes over the 225 queries yielded a **33.9 ms median** and **58.5 ms p95** for hybrid search alone. Timing excludes indexing, network requests and report generation. Repeated passes measure latency and check ranking stability. The relevance sample remains 225 queries.
+
+Run `python eval/evaluate_rag.py --output results.json` to download the checksum-verified archive and save a new run. For offline use, pass `--archive /path/to/cran.tar.gz`. Only NumPy and rank-bm25 are needed for this benchmark.
 
 ---
 
