@@ -28,7 +28,7 @@ os.makedirs(REPORTS_DIR, exist_ok=True)
 app = FastAPI(
     title="Agentic AI Academic Researcher API",
     description="Asynchronous REST API for autonomous academic literature discovery, hybrid RAG ingestion, and comparative review.",
-    version="2.1.0"
+    version="2.1.1"
 )
 
 # Configure CORS Whitelist via ALLOWED_ORIGINS environment variable
@@ -131,7 +131,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Agentic AI Academic Researcher",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "fast_model": os.getenv("GROQ_FAST_MODEL") or "groq/openai/gpt-oss-20b",
         "primary_model": os.getenv("GROQ_PRIMARY_MODEL") or os.getenv("GROQ_MODEL") or "groq/openai/gpt-oss-120b",
         "groq_configured": has_groq,
