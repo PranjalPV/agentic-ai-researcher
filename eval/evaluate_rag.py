@@ -1,128 +1,142 @@
-import os
+"""Benchmark the current in-memory retriever on Cranfield, without LLM calls.
+
+Run python eval/evaluate_rag.py [--archive cran.tar.gz] [--output results.json].
+Without --archive the public corpus is downloaded into memory.
+"""
+import argparse
+from collections import defaultdict
+import hashlib
+import io
+import json
+import platform
+import random
+import re
+import statistics
 import sys
-import time
-from typing import List, Dict, Any
+import tarfile
+from importlib.metadata import version
+from pathlib import Path
+from time import perf_counter_ns
+from urllib.request import urlopen
 
-# Ensure project root is on sys.path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rag.hybrid_rag import HybridRAG
 
-# Sample benchmark academic evaluation queries with known targets
-BENCHMARK_CASES = [
-    {
-        "query": "Direct Preference Optimization loss function and implicit reward formulation",
-        "keywords": ["dpo", "preference", "reward", "loss", "implicit"]
-    },
-    {
-        "query": "Parameter-efficient fine-tuning low-rank adaptation matrix decomposition LoRA",
-        "keywords": ["lora", "low-rank", "adaptation", "rank", "matrix"]
-    },
-    {
-        "query": "Mechanistic interpretability induction heads attention circuit in transformers",
-        "keywords": ["induction", "attention", "circuit", "head", "transformer"]
-    },
-    {
-        "query": "State space models linear time complexity Mamba selective state spaces",
-        "keywords": ["mamba", "selective", "state space", "ssm", "linear"]
-    },
-    {
-        "query": "Contrastive language image pretraining CLIP zero-shot multimodal alignment",
-        "keywords": ["clip", "contrastive", "zero-shot", "multimodal", "image"]
-    }
-]
+URL = "https://ir.dcs.gla.ac.uk/resources/test_collections/cran/cran.tar.gz"
+SHA256 = "8c48a8412e4a7e6e0dd5af99c959f8d75fdf88135602adc1a56aa22770652d64"
+K = 3  # The CrewAI retrieval tool uses this cutoff.
 
 
-def evaluate_retrieval_strategy(
-    rag: HybridRAG,
-    strategy: str,
-    top_k: int = 3
-) -> Dict[str, float]:
-    """
-    Evaluates Hit Rate@K, MRR (Mean Reciprocal Rank), and Average Latency.
-    Supported strategies: 'dense', 'sparse', 'hybrid'
-    """
-    hits = 0
-    reciprocal_ranks = []
-    latencies = []
+def records(text):
+    for block in re.split(r"(?m)^\.I +", text)[1:]:
+        number, body = block.split("\n", 1)
+        fields = re.split(r"(?m)^\.([TABW]) *\n", body)
+        yield int(number), dict(zip(fields[1::2], fields[2::2]))
 
-    for case in BENCHMARK_CASES:
-        query = case["query"]
-        expected_keywords = case["keywords"]
 
-        start = time.time()
-        if strategy == "dense":
-            results = rag.search(query, top_k=top_k, dense_weight=1.0, sparse_weight=0.0)
-        elif strategy == "sparse":
-            results = rag.search(query, top_k=top_k, dense_weight=0.0, sparse_weight=1.0)
-        else:  # hybrid
-            results = rag.search(query, top_k=top_k, dense_weight=0.5, sparse_weight=0.5)
-        latencies.append((time.time() - start) * 1000)
+def load_cranfield(path):
+    if path:
+        data = path.read_bytes()
+    else:
+        with urlopen(URL, timeout=60) as response:
+            data = response.read()
+    if hashlib.sha256(data).hexdigest() != SHA256:
+        raise ValueError("Unexpected Cranfield archive. Check the source and checksum.")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        def read(name):
+            with archive.extractfile(name) as stream:
+                return stream.read().decode("ascii").replace("\r\n", "\n")
 
-        # Check for keyword hit in top-k
-        found_rank = 0
-        for rank, item in enumerate(results, 1):
-            text = (item.get("text", "") + " " + str(item.get("metadata", {}))).lower()
-            if any(kw in text for kw in expected_keywords):
-                found_rank = rank
-                break
+        docs = list(records(read("cran.all.1400")))
+        # Cranfield judgments use sequential positions, not the .I query numbers.
+        queries = [" ".join(row["W"].split()) for _, row in records(read("cran.qry"))]
+        relevant = defaultdict(set)
+        for line in read("cranqrel").splitlines():
+            qid, doc_id, grade = map(int, line.split())
+            if grade > 0:  # Grades 1-4 count, -1 is excluded.
+                relevant[qid].add(doc_id)
+    if len(docs) != 1400 or len(queries) != 225 or set(relevant) != set(range(1, 226)):
+        raise ValueError("Incomplete document, query or relevance data")
+    papers = [{"title": fields["T"].strip(), "abstract": fields["W"].strip()}
+              for _, fields in docs]
+    return papers, [doc_id for doc_id, _ in docs], queries, relevant
 
-        if found_rank > 0:
-            hits += 1
-            reciprocal_ranks.append(1.0 / found_rank)
-        else:
-            reciprocal_ranks.append(0.0)
 
-    total = len(BENCHMARK_CASES)
+def benchmark(path, repeats):
+    papers, doc_ids, queries, relevant = load_cranfield(path)
+    engine = HybridRAG(collection_name="cranfield")
+    engine.ingest_papers(papers)
+    ids = engine.bm25_ids
+    doc_map = dict(zip(ids, doc_ids))
+    if len(doc_map) != len(papers) or len(set(doc_ids)) != len(papers):
+        raise ValueError("Index lost or merged documents")
+
+    # Direct baselines avoid zero-weight candidates leaking into search results.
+    rankings = {"tfidf": [], "bm25": [], "hybrid": []}
+    for query in queries:
+        hits = engine.vector_store.query(query, top_k=K)
+        rankings["tfidf"].append([doc_map[key] for key, _ in hits])
+        scores = engine.bm25_index.get_scores(query.lower().split())
+        order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+        rankings["bm25"].append([doc_ids[i] for i in order[:K] if scores[i] > 0])
+
+    # Measure only production search, excluding ingestion, formatting and LLM work.
+    for query in queries[:10]:
+        engine.search(query, top_k=K)
+    rng = random.Random(42)
+    timings = []
+    for run in range(repeats):
+        order = list(range(len(queries)))
+        rng.shuffle(order)
+        results = [None] * len(queries)
+        for i in order:
+            start = perf_counter_ns()
+            hits = engine.search(queries[i], top_k=K)
+            timings.append((perf_counter_ns() - start) / 1e6)
+            results[i] = [doc_map[hit["id"]] for hit in hits]
+        if run and results != rankings["hybrid"]:
+            raise RuntimeError("Rankings changed between repeated runs")
+        rankings["hybrid"] = results
+
+    metrics = {}
+    for strategy, runs in rankings.items():
+        ranks = []
+        recalls = []
+        for qid, retrieved in enumerate(runs, 1):
+            gold = relevant[qid]
+            ranks.append(next((i for i, doc in enumerate(retrieved, 1) if doc in gold), 0))
+            recalls.append(len(gold.intersection(retrieved)) / len(gold))
+        metrics[strategy] = {
+            "hits_at_1": ranks.count(1),
+            "hits_at_3": sum(rank > 0 for rank in ranks),
+            "mrr_at_3": statistics.mean(1 / rank if rank else 0 for rank in ranks),
+            "mean_recall_at_3": statistics.mean(recalls),
+        }
     return {
-        "strategy": strategy,
-        "hit_rate_at_k": round(hits / total, 3) if total else 0.0,
-        "mrr": round(sum(reciprocal_ranks) / total, 3) if total else 0.0,
-        "avg_latency_ms": round(sum(latencies) / total, 2) if total else 0.0
+        "dataset": "Cranfield", "documents": len(papers), "queries": len(queries),
+        "relevant_grades": [1, 2, 3, 4], "metrics": metrics,
+        "hybrid_search_ms": {
+            "samples": len(timings), "median": statistics.median(timings),
+            "p95": statistics.quantiles(timings, n=100, method="inclusive")[94],
+            "mean": statistics.mean(timings)
+        },
+        "environment": {"python": platform.python_version(), "os": platform.system(),
+                        "numpy": version("numpy"), "rank_bm25": version("rank-bm25")},
+        "rankings_by_query_position": rankings,
+        "hybrid_timings_ms": timings,
     }
-
-
-def run_benchmark():
-    print("=" * 65)
-    print("      HYBRID RAG RETRIEVAL BENCHMARK & EVALUATION SUITE")
-    print("=" * 65)
-
-    rag = HybridRAG(collection_name="eval_benchmark", persist_directory="chroma_db_eval")
-
-    # Ingest synthetic academic corpus for evaluation if empty
-    sample_docs = [
-        "Direct Preference Optimization (DPO) derives an exact closed-form expression for the optimal policy under the Bradley-Terry preference model, eliminating the need to fit a separate reward model or train with reinforcement learning.",
-        "Low-Rank Adaptation (LoRA) freezes pretrained transformer weights and injects trainable rank decomposition matrices into each layer, substantially decreasing the number of trainable parameters for fine-tuning.",
-        "Induction heads are two-layer attention circuits in Transformers that execute in-context copying and pattern completion by attending to previous tokens that followed the current token in earlier context.",
-        "Mamba introduces data-dependent selective state space models (SSMs) achieving linear-time sequence modeling while matching or surpassing attention-based Transformers on language benchmarks.",
-        "CLIP (Contrastive Language-Image Pretraining) trains an image encoder and text encoder jointly via contrastive loss over 400M web-curated pairs, demonstrating robust zero-shot classification capabilities."
-    ]
-
-    for i, doc in enumerate(sample_docs, 1):
-        cid = f"benchmark_doc_{i}"
-        rag.collection.upsert(
-            ids=[cid],
-            documents=[doc],
-            metadatas=[{"title": f"Academic Paper {i}", "page": 1, "source_file": f"paper_{i}.pdf"}],
-            embeddings=rag.embedder.encode([doc]).tolist()
-        )
-    rag._rebuild_bm25_from_chroma()
-
-    print(f"\nCorpus indexed with {len(rag.bm25_documents)} benchmark literature passages.\n")
-
-    strategies = ["dense", "sparse", "hybrid"]
-    metrics = []
-    for s in strategies:
-        res = evaluate_retrieval_strategy(rag, strategy=s, top_k=3)
-        metrics.append(res)
-
-    print(f"{'Strategy':<12} | {'Hit Rate@3':<12} | {'MRR':<10} | {'Avg Latency (ms)':<16}")
-    print("-" * 60)
-    for m in metrics:
-        print(f"{m['strategy'].capitalize():<12} | {m['hit_rate_at_k']:<12.3f} | {m['mrr']:<10.3f} | {m['avg_latency_ms']:<16.2f}")
-
-    print("\n[Summary] Hybrid Fusion (Dense + BM25 RRF) delivers superior keyword precision on academic acronyms while maintaining high semantic recall.")
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, help="Local copy of cran.tar.gz")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--output", type=Path, help="Write rankings and timings as JSON")
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    report = benchmark(args.archive, args.repeats)
+    if args.output:
+        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({k: v for k, v in report.items()
+                      if k not in ("rankings_by_query_position", "hybrid_timings_ms")}, indent=2))
