@@ -6,6 +6,7 @@ groq>=0.11.0
 pydantic>=2.10.0
 
 # Hybrid RAG & Lexical Storage (Ultra-Low Memory In-Memory Dense Vector Store + BM25)
+numpy>=1.23
 rank-bm25>=0.2.2
 PyMuPDF>=1.25.0
 
