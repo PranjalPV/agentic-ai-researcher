@@ -1,25 +1,57 @@
 import os
 import re
 import math
-from collections import Counter
+from collections import Counter, defaultdict
+import numpy as np
 from typing import List, Dict, Any, Optional
 from rank_bm25 import BM25Okapi
 
 
+class PostingIndex:
+    """Store rare terms sparsely and score common terms with vector operations."""
+
+    def __init__(self, size):
+        self.size = size
+        self.sparse = defaultdict(list)
+        self.dense = {}
+
+    def add(self, term, idx, weight):
+        if term in self.dense:
+            self.dense[term][idx] = weight
+            return
+        entries = self.sparse[term]
+        entries.append((idx, weight))
+        # A float64 array is cheaper than a long list of Python tuples.
+        if len(entries) >= max(16, self.size / 16):
+            values = np.zeros(self.size)
+            for position, value in entries:
+                values[position] = value
+            self.dense[term] = values
+            del self.sparse[term]
+
+    def rank(self, terms, limit, positive_only=False):
+        scores = np.zeros(self.size)
+        for term, weight in terms:
+            if term in self.dense:
+                scores += weight * self.dense[term]
+            else:
+                for idx, value in self.sparse.get(term, ()):
+                    scores[idx] += weight * value
+        best = np.argsort(-scores, kind="stable")[:limit]
+        if positive_only:
+            best = best[scores[best] > 0]
+        return [(int(i), float(scores[i])) for i in best]
+
+
 class FastTFIDFVectorStore:
-    """
-    High-efficiency in-memory subword/word n-gram vector store with cosine similarity.
-    Provides semantic vector matching without loading heavy ONNX/PyTorch C++ runtimes,
-    reducing memory consumption from ~150MB down to <2MB to guarantee 100% stability
-    on constrained 512MB cloud environments (Render Free Tier).
-    """
+    """In-memory TF-IDF cosine search over words and word bigrams."""
 
     def __init__(self):
         self.doc_ids: List[str] = []
         self.documents: List[str] = []
         self.metadatas: List[Dict[str, Any]] = []
         self.idf: Dict[str, float] = {}
-        self.doc_vectors: List[Dict[str, float]] = []
+        self.postings = PostingIndex(0)
 
     def _tokenize(self, text: str) -> List[str]:
         words = re.findall(r"\b\w{2,}\b", text.lower())
@@ -49,8 +81,8 @@ class FastTFIDFVectorStore:
 
         self.idf = {term: math.log((1 + n_docs) / (1 + count)) + 1.0 for term, count in df.items()}
 
-        self.doc_vectors = []
-        for doc in self.documents:
+        self.postings = PostingIndex(n_docs)
+        for idx, doc in enumerate(self.documents):
             tokens = self._tokenize(doc)
             tf = Counter(tokens)
             vec = {}
@@ -60,12 +92,11 @@ class FastTFIDFVectorStore:
                 vec[term] = val
                 norm_sq += val * val
             norm = math.sqrt(norm_sq) or 1.0
-            for term in vec:
-                vec[term] /= norm
-            self.doc_vectors.append(vec)
+            for term, weight in vec.items():
+                self.postings.add(term, idx, weight / norm)
 
     def query(self, query_text: str, top_k: int = 5) -> List[tuple]:
-        if not self.doc_vectors:
+        if not self.doc_ids:
             return []
         q_tokens = self._tokenize(query_text)
         q_tf = Counter(q_tokens)
@@ -80,23 +111,13 @@ class FastTFIDFVectorStore:
         for term in q_vec:
             q_vec[term] /= norm
 
-        scores = []
-        for idx, d_vec in enumerate(self.doc_vectors):
-            dot = sum(val * d_vec.get(term, 0.0) for term, val in q_vec.items())
-            scores.append((self.doc_ids[idx], dot))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return scores[:top_k]
+        # Accumulate in query order, keeping corpus order for ties and zero scores.
+        ranked = self.postings.rank(q_vec.items(), top_k)
+        return [(self.doc_ids[idx], score) for idx, score in ranked]
 
 
 class HybridRAG:
-    """
-    Production-grade, ultra-lightweight Hybrid RAG Engine combining:
-    1. Dense Semantic n-gram Vector Space with Cosine Similarity (<2MB RAM)
-    2. Sparse Lexical Retrieval via BM25Okapi (<1MB RAM)
-    3. Reciprocal Rank Fusion (RRF) for balanced multi-stage retrieval
-    4. Lazy layout-aware PDF parsing with page attribution (optional)
-    """
+    """Fuse TF-IDF and BM25 rankings using reciprocal rank fusion."""
 
     def __init__(
         self,
@@ -115,6 +136,30 @@ class HybridRAG:
         self.bm25_metadatas: List[Dict[str, Any]] = []
         self.bm25_ids: List[str] = []
         self.bm25_index: Optional[BM25Okapi] = None
+        self.bm25_postings = PostingIndex(0)
+        self.doc_positions = {}
+
+    def _rebuild_bm25(self):
+        # Use the same updated documents for both rankers, including replacements.
+        self.bm25_ids = self.vector_store.doc_ids.copy()
+        self.bm25_documents = self.vector_store.documents.copy()
+        self.bm25_metadatas = self.vector_store.metadatas.copy()
+        self.doc_positions = {doc_id: i for i, doc_id in enumerate(self.bm25_ids)}
+        index = BM25Okapi([doc.lower().split() for doc in self.bm25_documents])
+        self.bm25_index = index
+        self.bm25_postings = PostingIndex(len(self.bm25_ids))
+        # Cache the BM25Okapi contribution of each term at indexing time.
+        # Rebuild after ingestion because IDF and average length change.
+        for idx, freqs in enumerate(index.doc_freqs):
+            norm = index.k1 * (1 - index.b + index.b * index.doc_len[idx] / index.avgdl)
+            for term, freq in freqs.items():
+                weight = index.idf[term] * (freq * (index.k1 + 1) / (freq + norm))
+                self.bm25_postings.add(term, idx, weight)
+
+    def _bm25_candidates(self, query: str, limit: int) -> List[str]:
+        terms = ((term, 1.0) for term in query.lower().split())
+        ranked = self.bm25_postings.rank(terms, limit, positive_only=True)
+        return [self.bm25_ids[idx] for idx, _ in ranked]
 
     def chunk_pdf(
         self,
@@ -189,16 +234,7 @@ class HybridRAG:
         # Index dense vector store
         self.vector_store.add_documents(ids, documents, metadatas)
 
-        # Index BM25
-        for cid, doc, meta in zip(ids, documents, metadatas):
-            if cid not in self.bm25_ids:
-                self.bm25_ids.append(cid)
-                self.bm25_documents.append(doc)
-                self.bm25_metadatas.append(meta)
-
-        tokenized_corpus = [doc.lower().split() for doc in self.bm25_documents]
-        if tokenized_corpus:
-            self.bm25_index = BM25Okapi(tokenized_corpus)
+        self._rebuild_bm25()
 
         return len(chunks)
 
@@ -246,16 +282,7 @@ class HybridRAG:
         # Dense Vector indexing
         self.vector_store.add_documents(ids, documents, metadatas)
 
-        # BM25 Lexical indexing
-        for cid, doc, meta in zip(ids, documents, metadatas):
-            if cid not in self.bm25_ids:
-                self.bm25_ids.append(cid)
-                self.bm25_documents.append(doc)
-                self.bm25_metadatas.append(meta)
-
-        tokenized_corpus = [doc.lower().split() for doc in self.bm25_documents]
-        if tokenized_corpus:
-            self.bm25_index = BM25Okapi(tokenized_corpus)
+        self._rebuild_bm25()
 
         return len(documents)
 
@@ -268,7 +295,7 @@ class HybridRAG:
         rrf_k: int = 60
     ) -> List[Dict[str, Any]]:
         """
-        Executes Reciprocal Rank Fusion (RRF) between Dense (Semantic) and Sparse (BM25) searches.
+        Executes Reciprocal Rank Fusion (RRF) between TF-IDF and Sparse (BM25) searches.
         """
         total_docs = len(self.bm25_documents)
         if total_docs == 0:
@@ -276,17 +303,12 @@ class HybridRAG:
 
         fetch_k = min(top_k * 3, total_docs)
 
-        # 1. Dense Search
+        # 1. TF-IDF Search
         dense_hits = self.vector_store.query(query, top_k=fetch_k)
         dense_ranked_ids = [doc_id for doc_id, score in dense_hits]
 
         # 2. Sparse BM25 Search
-        sparse_ranked_ids = []
-        if self.bm25_index:
-            tokens = query.lower().split()
-            bm25_scores = self.bm25_index.get_scores(tokens)
-            sorted_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)
-            sparse_ranked_ids = [self.bm25_ids[i] for i in sorted_indices[:fetch_k] if bm25_scores[i] > 0]
+        sparse_ranked_ids = self._bm25_candidates(query, fetch_k)
 
         # 3. Reciprocal Rank Fusion
         rrf_scores: Dict[str, float] = {}
@@ -298,15 +320,13 @@ class HybridRAG:
 
         sorted_results = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
 
-        id_to_meta = {cid: meta for cid, meta in zip(self.bm25_ids, self.bm25_metadatas)}
-        id_to_doc = {cid: doc for cid, doc in zip(self.bm25_ids, self.bm25_documents)}
-
         final_chunks = []
         for doc_id, score in sorted_results:
+            idx = self.doc_positions[doc_id]
             final_chunks.append({
                 "id": doc_id,
-                "text": id_to_doc.get(doc_id, ""),
-                "metadata": id_to_meta.get(doc_id, {}),
+                "text": self.bm25_documents[idx],
+                "metadata": self.bm25_metadatas[idx],
                 "rrf_score": score
             })
 
