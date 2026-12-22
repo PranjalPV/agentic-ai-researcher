@@ -1,6 +1,6 @@
 # 🔬 Agentic AI Academic Researcher 2.0
 
-An autonomous, multi-agent literature intelligence engine that scours preprint repositories (arXiv, Semantic Scholar), ingests academic research literature into a **Hybrid Retrieval Engine (Dense Vector + BM25 Lexical with Reciprocal Rank Fusion)**, and generates structured comparative analyses, empirical benchmarks, critical research gaps, and actionable future directions with direct read and download links.
+An autonomous, multi-agent literature intelligence engine that scours preprint repositories (arXiv, Semantic Scholar), ingests academic research literature into a **Hybrid Retrieval Engine (TF-IDF + BM25 with Reciprocal Rank Fusion)**, and generates structured comparative analyses, empirical benchmarks, critical research gaps, and actionable future directions with direct read and download links.
 
 ---
 
@@ -30,8 +30,8 @@ flowchart TD
 
     subgraph "Hybrid RAG Engine (rag/hybrid_rag.py)"
         Agent2 -->|Metadata & Abstracts| Embedder[Fast n-gram TF-IDF Vectorizer]
-        Embedder -->|Dense Semantic Vectors| DenseVec[(In-Memory Vector Space: <2MB RAM)]
-        Agent2 -->|Sparse Tokenization| BM25[(BM25Okapi Lexical Index: <1MB RAM)]
+        Embedder -->|TF-IDF Weights| DenseVec[(In-Memory TF-IDF Index)]
+        Agent2 -->|Sparse Tokenization| BM25[(BM25Okapi Lexical Index)]
         
         DenseVec & BM25 -->|RRF Fusion k=60| RRFEngine[Reciprocal Rank Fusion]
         RRFEngine -->|Grounded Context with Direct Paper Links| Agent3
@@ -46,9 +46,9 @@ flowchart TD
 
 ### 1. Ultra-Lightweight Hybrid Search with Reciprocal Rank Fusion (RRF)
 * **The Problem with Naive RAG & Heavy Embedders:** Standard embeddings (like PyTorch or heavy ONNX runtimes) consume 150MB–450MB of RAM, causing immediate Out-of-Memory (OOM) crashes on 512MB cloud environments like Render. Furthermore, academic papers are filled with specialized acronyms (*LoRA*, *DPO*, *Mamba*, *SSM*, *KV-Cache*) that pure dense vectors often blur into generic clusters.
-* **The Solution:** We combine dense semantic n-gram vectors (<2MB RAM) and sparse exact-match lexical retrieval (`BM25Okapi`, <1MB RAM) fused via **Reciprocal Rank Fusion (RRF)**:
+* **The Solution:** Combine TF-IDF cosine and BM25 rankings with **Reciprocal Rank Fusion (RRF)**.
   $$RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$$
-  with $k=60$. This guarantees both deep conceptual recall and pinpoint keyword accuracy with zero cloud OOM risk.
+  with $k=60$. The benchmark below compares the combined ranking with each component.
 
 ### 2. Cloud-Native Ingestion with Direct Paper Links
 * Rather than downloading heavy 20MB binary PDF files over HTTP and running CPU-intensive parsers on constrained cloud servers, the ingestion engine extracts high-density academic abstracts, methodologies, and findings directly from arXiv and Semantic Scholar.
@@ -87,7 +87,14 @@ flowchart TD
 
 The hybrid method ranked a relevant document first on six more queries than BM25. BM25 returned at least one relevant document in the top three on one more query than hybrid. MRR@3 measures the reciprocal rank of the first relevant result, with zero for a miss. Mean recall@3 averages the fraction of each query's relevant documents retrieved in three results.
 
-[Recorded rankings and timings](eval/cranfield_results.json) come from a local Windows run with Python 3.11.0, NumPy 1.26.4 and rank-bm25 0.2.2. After ten warm-up searches, three shuffled passes over the 225 queries yielded a **33.9 ms median** and **58.5 ms p95** for hybrid search alone. Timing excludes indexing, network requests and report generation. Repeated passes measure latency and check ranking stability. The relevance sample remains 225 queries.
+[Optimized run](eval/cranfield_results.json) and [baseline run](https://github.com/PranjalPV/agentic-ai-researcher/blob/2faf7bff147cdd9bfd34d02486badf0f99034ca6/eval/cranfield_results.json) used Windows, Python 3.11.0, NumPy 1.26.4 and rank-bm25 0.2.2. Each run used ten warm-up searches and three shuffled passes over the same 225 queries (675 timed searches).
+
+| Local hybrid search | Median | p95 |
+| --- | ---: | ---: |
+| Original | 33.92 ms | 58.45 ms |
+| Inverted indexes and vectorized scoring | 0.98 ms | 1.72 ms |
+
+Median latency fell by 97.1% with identical ordered top-three results for all 225 queries. The index precomputes per-term BM25 contributions and normalized TF-IDF weights. Rare terms use sparse postings and frequent terms use NumPy arrays. This trades additional indexing work and memory for faster searches. Timings exclude ingestion, network calls, formatting and report generation.
 
 Run `python eval/evaluate_rag.py --output results.json` to download the checksum-verified archive and save a new run. For offline use, pass `--archive /path/to/cran.tar.gz`. Only NumPy and rank-bm25 are needed for this benchmark.
 
@@ -170,7 +177,7 @@ agentic-ai-researcher/
 ├── eval/
 │   └── evaluate_rag.py        # RAG benchmarking suite (Hit Rate, MRR, Latency)
 ├── rag/
-│   ├── hybrid_rag.py          # TF-IDF dense vector store (<2MB RAM) + BM25 sparse index + RRF fusion
+│   ├── hybrid_rag.py          # Inverted TF-IDF and BM25 indexes with RRF fusion
 │   └── rag_tool.py            # CrewAI tool wrapper with session management
 ├── schemas/
 │   ├── __init__.py
